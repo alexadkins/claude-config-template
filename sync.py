@@ -56,6 +56,8 @@ GLOBAL = "claude/global"
 PROJECTS = "claude/projects"
 GLOBAL_NAMES = ["CLAUDE.md", "keybindings.json", "agents", "commands"]
 SKIP_NAMES = {".DS_Store", "Thumbs.db", "desktop.ini"}
+STARTED = time.monotonic()
+HOOK_LS_REMOTE_TIMEOUT = 6  # seconds; the SessionStart hook itself is killed at 20
 HOST = platform.node().split(".")[0] or "unknown"
 WINDOWS = os.name == "nt"
 
@@ -124,9 +126,12 @@ def notify(msg):
         pass
 
 
-def git(*args, check=True):
+def git(*args, check=True, timeout=60):
+    """Run git in the repo. timeout applies to the network/stateful commands."""
     env = dict(os.environ)
-    env.setdefault("GIT_SSH_COMMAND", "ssh -o ConnectTimeout=5 -o BatchMode=yes")
+    # ServerAlive: drop a connection that stalls after connecting (~6s of silence)
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o ConnectTimeout=5 -o BatchMode=yes "
+                                      "-o ServerAliveInterval=3 -o ServerAliveCountMax=2")
     # launchd / Task Scheduler PATHs lack uv's default install dir (pre-commit needs uv)
     env["PATH"] = os.pathsep.join([str(Path.home() / ".local" / "bin"), env.get("PATH", "")])
     cmd = ["git", "-C", str(REPO), *args]
@@ -136,7 +141,7 @@ def git(*args, check=True):
     if args[0] in ("pull", "push", "fetch", "ls-remote", "commit", "rebase"):
         # network or slow/stateful (commit runs the FERPA hook): no retry, a killed
         # run can leave a rebase or index.lock behind
-        r = subprocess.run(cmd, capture_output=True, text=True, **env_kw, timeout=60)
+        r = subprocess.run(cmd, capture_output=True, text=True, **env_kw, timeout=timeout)
     else:
         # local commands take ms, but the first git call after ~20 min idle
         # sometimes stalls on Windows (cold start); retry once before failing
@@ -477,7 +482,7 @@ def acquire_lock():
     return False
 
 
-def sync(hook_cwd=None, stage_only=False):
+def sync(hook_cwd=None, stage_only=False, from_hook=False):
     cfg = load_config()
     if discover(cfg, hook_cwd):
         save_config(cfg)
@@ -485,8 +490,14 @@ def sync(hook_cwd=None, stage_only=False):
 
     online = False
     if not stage_only and git("remote", "get-url", "origin", check=False).returncode == 0:
-        heads = git("ls-remote", "--heads", "origin", "main", check=False)
-        online = heads.returncode == 0
+        try:
+            heads = git("ls-remote", "--heads", "origin", "main", check=False,
+                        timeout=HOOK_LS_REMOTE_TIMEOUT if from_hook else 60)
+            online = heads.returncode == 0
+        except subprocess.TimeoutExpired as e:
+            if not from_hook:
+                raise
+            log(f"git ls-remote: no answer in {e.timeout}s")
         if not online:
             log("offline: syncing locally, will push next time")
         elif heads.stdout.strip():
@@ -623,6 +634,11 @@ def backup_transcripts(cfg):
     log(f"transcripts: {copied} file(s) copied to {dest}")
 
 
+def elapsed():
+    """Time since this script started (excludes uv/Python startup)."""
+    return f"{time.monotonic() - STARTED:.1f}s"
+
+
 def main():
     args = sys.argv[1:]
     if "--enable-dotfiles" in args:
@@ -649,6 +665,7 @@ def main():
             cfg = load_config()
             if cwd and add_project(cfg, cwd):
                 save_config(cfg)
+            log(f"already synced today ({elapsed()})")
             return
     if not acquire_lock():
         log("skip: already running")
@@ -657,7 +674,7 @@ def main():
         log(f"=== sync on {HOST}")
         if load_config().get("start_onedrive"):
             start_onedrive()
-        sync(cwd, stage_only="--stage-only" in args)
+        sync(cwd, stage_only="--stage-only" in args, from_hook="--first-of-day" in args)
         check_blocklist(load_config())
         if "--nightly" in args:
             backup_transcripts(load_config())
@@ -665,6 +682,7 @@ def main():
         log(f"ERROR {e!r}")
         notify(f"Sync error: {e}")
     finally:
+        log(f"=== done in {elapsed()}")
         LOCK.rmdir()
 
 
